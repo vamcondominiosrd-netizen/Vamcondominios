@@ -70,6 +70,10 @@ type CuentaBancaria = {
   balance_actual: number | null;
 };
 
+function centavos(valor: number | string | null | undefined) {
+  return Math.round(Number(valor || 0) * 100);
+}
+
 function dinero(valor: number | null | undefined) {
   return Number(valor || 0).toLocaleString("es-DO", {
     minimumFractionDigits: 2,
@@ -571,15 +575,14 @@ export default function CajaChicaPage() {
     }
 
     const disponibleParaValidar =
-      disponibleCajaChica +
-      (editandoGastoId ? montoOriginalEdicion : 0);
+      disponibleOperacionGasto;
 
-    if (montoNumerico > disponibleParaValidar) {
+    if (centavos(montoNumerico) > centavos(disponibleParaValidar)) {
       alert(
         `No se puede ${editandoGastoId ? "modificar" : "registrar"} este gasto porque supera el disponible de caja chica.\n\nDisponible para esta operación: RD$ ${dinero(
           disponibleParaValidar,
         )}\nMonto gasto: RD$ ${dinero(montoNumerico)}\nDiferencia: RD$ ${dinero(
-          montoNumerico - disponibleParaValidar,
+          (centavos(montoNumerico) - centavos(disponibleParaValidar)) / 100,
         )}`,
       );
       return;
@@ -621,7 +624,7 @@ export default function CajaChicaPage() {
         const nuevoDisponible =
           data?.disponible_actual !== undefined
             ? Number(data.disponible_actual)
-            : disponibleParaValidar - montoNumerico;
+            : (centavos(disponibleParaValidar) - centavos(montoNumerico)) / 100;
 
         alert(
           `Gasto de caja chica modificado correctamente.\n\nMonto: RD$ ${dinero(
@@ -655,7 +658,7 @@ export default function CajaChicaPage() {
         const nuevoDisponible =
           data?.disponible_actual !== undefined
             ? Number(data.disponible_actual)
-            : disponibleCajaChica - montoNumerico;
+            : (centavos(disponibleCajaChica) - centavos(montoNumerico)) / 100;
 
         alert(
           `Gasto de caja chica registrado correctamente.\n\nMonto: RD$ ${dinero(
@@ -698,17 +701,18 @@ export default function CajaChicaPage() {
     }
   }, [tipoFondo, fondoInicialPendienteBanco?.id]);
 
-  const totalGastos = gastos.reduce((sum, g) => sum + Number(g.monto || 0), 0);
-  const totalFondos = fondos.reduce(
-    (sum, f) =>
-      String(f.estado || "").toLowerCase() === "anulado"
-        ? sum
-        : sum + Number(f.monto || 0),
+  const totalGastosCentavos = gastos.reduce((sum, g) => sum + centavos(g.monto), 0);
+  const totalFondosCentavos = fondos.reduce(
+    (sum, f) => String(f.estado || "").toLowerCase() === "anulado"
+      ? sum : sum + centavos(f.monto),
     0,
   );
-  const disponibleCajaChica = totalFondos - totalGastos;
+  const totalGastos = totalGastosCentavos / 100;
+  const totalFondos = totalFondosCentavos / 100;
+  const disponibleCentavos = totalFondosCentavos - totalGastosCentavos;
+  const disponibleCajaChica = disponibleCentavos / 100;
   const disponibleOperacionGasto =
-    disponibleCajaChica + (editandoGastoId ? montoOriginalEdicion : 0);
+    (disponibleCentavos + (editandoGastoId ? centavos(montoOriginalEdicion) : 0)) / 100;
 
   const ultimosGastos = useMemo(() => gastos.slice(0, 6), [gastos]);
   const ultimoFondo = fondos[0];
@@ -792,21 +796,21 @@ export default function CajaChicaPage() {
                   value={monto}
                   onChange={(e) => setMonto(e.target.value)}
                   className={`w-full rounded-xl border px-4 py-3 ${
-                    Number(monto || 0) > disponibleOperacionGasto
+                    centavos(monto) > centavos(disponibleOperacionGasto)
                       ? "border-red-300 bg-red-50"
                       : ""
                   }`}
                   placeholder="0.00"
                 />
 
-                {Number(monto || 0) > disponibleOperacionGasto && (
+                {centavos(monto) > centavos(disponibleOperacionGasto) && (
                   <div className="mt-2 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
                     <p className="font-black">Monto supera el disponible</p>
                     <p className="mt-1">
                       {editandoGastoId ? "Disponible para edición" : "Disponible"}: RD${" "}
                   {dinero(disponibleOperacionGasto)} · Monto:
                       RD$ {dinero(Number(monto || 0))} · Diferencia: RD${" "}
-                      {dinero(Number(monto || 0) - disponibleOperacionGasto)}
+                      {dinero((centavos(monto) - centavos(disponibleOperacionGasto)) / 100)}
                     </p>
                   </div>
                 )}

@@ -2,7 +2,7 @@
 
 /**
  * VAM Condominios — Reporte de consumo y compras de gas por tanque.
- * v1.0.0 | Exclusivo Condominio Don Juan I, condominio_id = 24.
+ * v1.3.1 | Exclusivo Condominio Don Juan I, condominio_id = 24.
  * SOLO LECTURA: nunca crea ni modifica lecturas, cargos, recepciones o facturas.
  * Basado en la plantilla «CUENTA POR COBRAR USO GAS 2026» facilitada.
  */
@@ -10,7 +10,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { supabase } from "@/app/lib/supabaseClient";
 
 const CONDOMINIO_ID = 24;
-const VERSION = "v1.3.0";
+const VERSION = "v1.3.1";
 const NOMBRE = "RESIDENCIAL COLINAS DEL OESTE DON JUAN I";
 const FECHA_DEFECTO = (() => {
   const hoy = new Date();
@@ -376,12 +376,12 @@ export default function ReporteGasDonJuan() {
     <main className="min-h-screen bg-slate-100 p-4 text-slate-950 md:p-7">
       <style>{`
         .gas-scroll {overflow-x:auto; width:100%}
-        .gas-report {border-collapse:collapse; min-width:1940px; width:100%; font-family:Arial,sans-serif; color:#111827}
-        .gas-report th,.gas-report td {border:1px solid #334155;padding:5px 6px; font-size:10px;vertical-align:middle}
+        .gas-report {border-collapse:collapse; min-width:2400px; width:100%; font-family:Arial,sans-serif; color:#111827}
+        .gas-report th,.gas-report td {border:1px solid #334155;padding:5px 6px; font-size:13px;vertical-align:middle}
         .gas-report th {background:#e2e8f0;text-align:center; font-weight:800; line-height:1.25;white-space:normal}
-        .gas-report td {text-align:right;white-space:nowrap}
+        .gas-report td {text-align:right;white-space:nowrap;font-weight:600;font-variant-numeric:tabular-nums}
         .gas-report td:first-child {text-align:left}
-        .gas-report .name-col {min-width:185px}
+        .gas-report .name-col {min-width:220px}
         .gas-report .apt-col {min-width:44px;text-align:center}
         .gas-report .resumen-tanque {background:rgba(220,230,240,.7);font-weight:700;text-align:center;vertical-align:middle}
         .gas-report .sombra-0 {background:#f1f5f9}.gas-report .sombra-1{background:#def7f8}.gas-report .sombra-2{background:#fff5df}
@@ -399,7 +399,11 @@ export default function ReporteGasDonJuan() {
           .gas-report thead tr {display:table-row!important;break-inside:avoid!important;page-break-inside:avoid!important}
           .gas-report thead th {display:table-cell!important;visibility:visible!important;opacity:1!important;color:#111827!important;background:#e2e8f0!important;font-weight:800!important;line-height:1.3!important;padding:6px 3px!important;vertical-align:middle!important;overflow:visible!important;white-space:normal!important;overflow-wrap:break-word!important}
           .gas-report tbody {display:table-row-group!important}
-          .gas-report th,.gas-report td {font-size:8.2px!important;padding:2px 2px!important;white-space:normal!important;overflow-wrap:anywhere}
+          .gas-report th,.gas-report td {font-size:11px!important;padding:3px 2px!important;white-space:normal!important;overflow-wrap:normal}
+          .gas-report thead th {font-size:9px!important;overflow-wrap:break-word!important}
+          .gas-report td {font-weight:600;line-height:1.25}
+          .gas-report .name-col {overflow-wrap:break-word}
+          .gas-report td.resumen-tanque,.gas-report .total td {font-size:12px!important;font-weight:800;overflow-wrap:normal}
           .gas-report .name-col {min-width:0;width:13%}
           .gas-report .apt-col {min-width:0;width:3%}
           .seccion-reporte {box-shadow:none!important;border:0!important;padding:0!important}

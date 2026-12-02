@@ -1,21 +1,21 @@
 "use client";
 
 /**
- * VAM Condominios | Comprobantes Fiscales B02 v1.0.2 (19/10/2026)
+ * VAM Condominios | Comprobantes Fiscales B02 v1.2.6 (01/12/2026)
  * Don Juan I (condominio_id 24): factura de mantenimiento del mes seleccionado
  * y gas del mes ANTERIOR. Los NCF sólo son emitidos por un RPC atómico Supabase.
  * Nunca se asigna un NCF en JavaScript ni se imprime como emitido si es borrador.
  * Requiere ejecutar supabase/01_comprobantes_fiscales.sql y completar autorización.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FileText, Printer, RefreshCw, ShieldCheck, Search, AlertTriangle } from "lucide-react";
 import { supabase } from "@/app/lib/supabaseClient";
 import PageContainer from "@/components/vam/enterprise/PageContainer";
 
-const VERSION = "v1.0.2";
-const FECHA_VERSION = "19/10/2026";
+const VERSION = "v1.2.6";
+const FECHA_VERSION = "01/12/2026";
 const SELLO_URL = "/sello-don-juan.png";
 const ID_DON_JUAN = 24;
 
@@ -113,6 +113,16 @@ export default function ComprobantesFiscalesPage() {
   const [mensaje,setMensaje]=useState("");
   const [aviso,setAviso]=useState("");
   const [error,setError]=useState("");
+  const [enviandoCorreo,setEnviandoCorreo]=useState(false);
+  type FilaCorreo = {id:number; codigo:string; ncf:string; destino:string; estado:string; detalle:string; seleccionado:boolean};
+  const [filasCorreo,setFilasCorreo]=useState<FilaCorreo[]>([]);
+  const [loteCorreo,setLoteCorreo]=useState("");
+  const [ocupadoCorreo,setOcupadoCorreo]=useState(false);
+  const bloqueoCorreo=useRef(false);
+  const detenerCorreo=useRef(false);
+  const [masivo,setMasivo]=useState(false);
+  const [resultados,setResultados]=useState<{id:number;codigo:string;estado:string;detalle:string}[]>([]);
+  const [validado,setValidado]=useState("");
   const [sello,setSello]=useState<string|null>(null);
 
   const gasPeriodo = useMemo(()=>condominioId===ID_DON_JUAN ? periodoAnterior(periodo) : periodo,[condominioId,periodo]);
@@ -224,8 +234,60 @@ export default function ComprobantesFiscalesPage() {
   const fechaFactura = documento ? fechaBonita(documento.fecha_emision) : new Date().toLocaleDateString("es-DO");
   const filtrados = historial.filter(h=>`${h.ncf} ${h.codigo_apartamento} ${h.propietario} ${h.periodo}`.toLowerCase().includes(busquedaHistorial.toLowerCase()));
 
+  async function procesarMasivo(emitirAhora:boolean){
+    if(!condominioId||masivo||cargando||emitiendo||!unidades.length||!/^\d{4}-(0[1-9]|1[0-2])$/.test(periodo))return;
+    if(emitirAhora && (validado!==`${condominioId}:${periodo}` || !window.confirm(`Emitir comprobantes pendientes de ${mesBonito(periodo)}? Los NCF se asignarán definitivamente en Supabase.`)))return;
+    setMasivo(true);setResultados([]);setValidado("");setError("");
+    try {
+      const permiso=await supabase.rpc("vam_cf_verificar_permiso",{p_condominio_id:condominioId,p_emitir:emitirAhora});
+      if(permiso.error||permiso.data!==true)throw new Error(permiso.error?.message||"Sin permiso fiscal");
+      const estado=await supabase.rpc("vam_cf_estado_secuencia",{p_condominio_id:condominioId});
+      if(estado.error)throw new Error(estado.error.message);
+      const f=estado.data as Fiscal;
+      if(!f?.habilitada||!f.autorizacion_verificada||!f.proximo_ncf||f.itbis_mantenimiento==="PENDIENTE"||f.itbis_gas==="PENDIENTE")throw new Error("Configuración fiscal pendiente");
+      const filas:{id:number;codigo:string;estado:string;detalle:string}[]=[];
+      for(const u of unidades){
+        const fila={id:u.id,codigo:u.codigo,estado:"LISTA",detalle:""};
+        try {
+          const d=await supabase.rpc("vam_cf_documento_por_unidad_periodo",{p_condominio_id:condominioId,p_unidad_id:u.id,p_periodo:periodo});
+          if(d.error)throw new Error(d.error.message);
+          if(d.data){fila.estado=d.data.estado==="EMITIDO"?"EXISTENTE":"BLOQUEADA";fila.detalle=d.data.ncf||"Documento existente";}
+          else {
+            const c=await supabase.from("cargos_periodicos").select("id,periodo,tipo_cargo,monto,estado").eq("condominio_id",condominioId).eq("unidad_id",u.id).in("periodo",Array.from(new Set([periodo,gasPeriodo])));
+            if(c.error)throw new Error(c.error.message);
+            const cargosValidos=(c.data||[]).filter(x=>String(x.estado||"").toUpperCase()!=="ANULADO");
+            const m=cargosValidos.filter(x=>x.periodo===periodo&&["ORDINARIO","MANTENIMIENTO"].includes(String(x.tipo_cargo||"").toUpperCase())).reduce((a,x)=>a+Number(x.monto||0),0);
+            if(m<=0)throw new Error("Sin mantenimiento positivo");
+            if(gasObligatorio){
+              const ids=cargosValidos.filter(x=>x.periodo===gasPeriodo&&String(x.tipo_cargo||"").toUpperCase()==="GAS").map(x=>x.id);
+              if(!ids.length)throw new Error("Sin cargo GAS");
+              const g=await supabase.from("gas_facturacion_unidades").select("id").eq("condominio_id",condominioId).eq("unidad_id",u.id).eq("periodo",`${gasPeriodo}-01`).eq("estado","APROBADA").in("cargo_periodico_id",ids).limit(1);
+              if(g.error||!g.data?.length)throw new Error(g.error?.message||"Gas no aprobado o no vinculado");
+            }
+            fila.detalle="Cargos verificados; validación definitiva en servidor";
+          }
+        }catch(e){fila.estado="ERROR";fila.detalle=e instanceof Error?e.message:String(e);}
+        filas.push(fila);setResultados([...filas]);
+      }
+      const pendientes=filas.filter(x=>x.estado==="LISTA");
+      const siguiente=Number(f.proximo_ncf.slice(3));
+      if(!Number.isInteger(siguiente)||siguiente<Number(f.rango_inicio)||siguiente+pendientes.length-1>Number(f.rango_fin))throw new Error("Rango NCF insuficiente o inválido");
+      if(!emitirAhora){setValidado(`${condominioId}:${periodo}`);return;}
+      for(const fila of pendientes){
+        try{
+          const r=await supabase.rpc("vam_cf_emitir_factura",{p_condominio_id:condominioId,p_unidad_id:fila.id,p_periodo:periodo});
+          if(r.error)throw new Error(r.error.message);
+          if(r.data?.documento?.estado!=="EMITIDO"||!r.data?.documento?.ncf)throw new Error("Respuesta no confirma emisión; consultar antes de reintentar");
+          fila.estado=r.data.reutilizado?"EXISTENTE":"EMITIDA";fila.detalle=r.data.documento.ncf;
+        }catch(e){fila.estado="ERROR";fila.detalle=e instanceof Error?e.message:String(e);}
+        setResultados(filas.map(x=>({...x})));
+      }
+      await cargarFiscal(condominioId);
+    }catch(e){setError(e instanceof Error?e.message:String(e));}
+    finally{setMasivo(false);}
+  }
   async function emitir(){
-    if(!condominioId||!unidadId||!puedeEmitir)return;
+    if(!condominioId||!unidadId||!puedeEmitir||masivo)return;
     if(!window.confirm(`CONFIRMAR EMISIÓN FISCAL\n\nCondominio: ${condominio.nombre}\nApartamento: ${unidad?.codigo}\nMes: ${mesBonito(periodo)}\nMantenimiento: ${pesos(totalMantenimiento)}\nGas (${mesBonito(gasPeriodo)}): ${pesos(totalGas)}\nTotal: ${pesos(total)}\n\nEl servidor asignará un NCF B02 ÚNICO y guardará un documento inmutable. ¿Emitir?`))return;
     setEmitiendo(true);setError("");setMensaje("");
     try {
@@ -249,7 +311,65 @@ export default function ComprobantesFiscalesPage() {
     }
     const reader=new FileReader();reader.onload=()=>{if(typeof reader.result==="string")setSello(reader.result);};reader.readAsDataURL(f);
   }
-  function abrirHistorial(h:Historial){setUnidadId(String(h.unidad_id));setPeriodo(h.periodo);void consultar(String(h.unidad_id),h.periodo);}
+  function abrirHistorial(h:Historial){if(masivo||emitiendo||cargando)return;const id=h.unidad_id||unidades.find(u=>normalizar(u.codigo)===normalizar(h.codigo_apartamento))?.id;if(!id){setError("Unidad histórica no localizada");return;}setValidado("");setResultados([]);setUnidadId(String(id));setPeriodo(h.periodo);void consultar(String(id),h.periodo);}
+
+  async function enviarCorreo(){
+    if(!documento||documento.estado!=="EMITIDO"||enviandoCorreo||bloqueoCorreo.current)return;
+    setEnviandoCorreo(true);setError("");setMensaje("");
+    try{
+      const {data}=await supabase.auth.getSession();
+      if(!data.session)throw new Error("Sesión no disponible");
+      const base={condominio_id:documento.condominio_id,unidad_id:documento.unidad_id,periodo:documento.periodo};
+      const llamar=async(body:object)=>{const r=await fetch("/api/comprobantes-fiscales/enviar-correo",{method:"POST",headers:{"Content-Type":"application/json",Authorization:`Bearer ${data.session!.access_token}`},body:JSON.stringify(body)});const j=await r.json();if(!r.ok||!j.ok)throw new Error(j.mensaje||"Error de envío");return j;};
+      const previo=await llamar(base);
+      const historial = previo.historial || [];
+      if(historial.some((h:{estado:string})=>h.estado==="ENVIANDO")){setError("Existe un envío en proceso. Revise el historial antes de continuar.");return;}
+      const anterior=historial[0];
+      if(anterior)setMensaje(`Correo ${anterior.estado} — ${anterior.enviado_at ? new Date(anterior.enviado_at).toLocaleString("es-DO",{timeZone:"America/Santo_Domingo"}) : "sin fecha"}`);
+      if(!window.confirm(`${anterior?"Reenviar":"Enviar"} ${previo.ncf} a ${previo.destino}?${anterior?" Se registrará un nuevo envío.":""}`))return;
+      const resultado=await llamar({...base,confirmar:true,destino_confirmado:previo.destino,reenviar:!!anterior,ultimo_envio_id:anterior?.id??null});setMensaje(resultado.mensaje);
+    }catch(e){setError(e instanceof Error?e.message:"Error de envío");}finally{setEnviandoCorreo(false);}
+  }
+
+  async function procesarCorreos(enviar:boolean){
+    if(!condominioId||!listo||masivo||cargando||emitiendo||enviandoCorreo||bloqueoCorreo.current)return;
+    const contexto=`${condominioId}:${periodo}`;
+    const seleccion=filasCorreo.filter(f=>f.seleccionado&&f.estado==="LISTA");
+    if(enviar&&(loteCorreo!==contexto||!seleccion.length||!window.confirm(`Enviar ${seleccion.length} facturas pendientes de ${mesBonito(periodo)} a los destinatarios mostrados? No se emitirán NCF.`)))return;
+    bloqueoCorreo.current=true; detenerCorreo.current=false; setOcupadoCorreo(true); setError("");
+    try{
+      const {data}=await supabase.auth.getSession();
+      if(!data.session)throw new Error("Sesión no disponible");
+      const llamar=async(body:object)=>{
+        const r=await fetch("/api/comprobantes-fiscales/enviar-correo",{method:"POST",headers:{"Content-Type":"application/json",Authorization:`Bearer ${data.session!.access_token}`},body:JSON.stringify(body)});
+        const j=await r.json(); if(!r.ok||!j.ok)throw new Error(j.mensaje||"Error de envío"); return j;
+      };
+      if(!enviar){setFilasCorreo([]);setLoteCorreo("");}
+      const lista=enviar?seleccion:unidades.map(u=>({id:u.id,codigo:u.codigo,ncf:"",destino:"",estado:"",detalle:"",seleccionado:false}));
+      for(const f of lista){
+        if(detenerCorreo.current)break;
+        const base={condominio_id:condominioId,unidad_id:f.id,periodo,masivo:true};
+        let fila={...f,seleccionado:false};
+        try{
+          const previo=await llamar(base);
+          fila={...fila,ncf:previo.ncf,destino:previo.destino};
+          const h=previo.historial||[];
+          if(h.some((x:{estado:string})=>x.estado==="ENVIANDO")){fila.estado="EN PROCESO";fila.detalle="Requiere conciliación";}
+          else if(h.some((x:{estado:string})=>["ENVIADO","ENTREGADO","LEIDO"].includes(x.estado))){fila.estado="ENVIADA";fila.detalle="Ya registrada";}
+          else if(h.length){fila.estado="REVISAR";fila.detalle="Usar envío individual";}
+          else if(enviar){
+            if(previo.destino!==f.destino||previo.ncf!==f.ncf)throw new Error("Datos cambiaron; vuelva a validar");
+            await llamar({...base,confirmar:true,destino_confirmado:f.destino,ncf_confirmado:f.ncf,reenviar:false});
+            fila.estado="ENVIADA";fila.detalle="Aceptada por Resend";
+          }else{fila.estado="LISTA";fila.detalle="Pendiente de envío";fila.seleccionado=true;}
+        }catch(e){fila.estado="REVISAR";fila.detalle=e instanceof Error?e.message:"Resultado incierto; consulte historial";}
+        setFilasCorreo(old=>enviar?old.map(x=>x.id===fila.id?fila:x):[...old,fila]);
+        await new Promise(resolve=>setTimeout(resolve,600));
+      }
+      if(!enviar&&!detenerCorreo.current)setLoteCorreo(contexto);
+    }catch(e){setError(e instanceof Error?e.message:"Error de procesamiento");}
+    finally{bloqueoCorreo.current=false;setOcupadoCorreo(false);}
+  }
 
   const nombreEmisor=documento?.nombre_emisor||condominio.nombre;
   const rncEmisor=documento?.rnc_emisor||condominio.rnc;
@@ -289,21 +409,22 @@ export default function ComprobantesFiscalesPage() {
         <h2 className="mb-4 font-black text-slate-900">Factura mensual del propietario</h2>
         <div className="grid gap-4 md:grid-cols-[2fr_1fr]">
           <label className="space-y-1 text-sm font-bold">Apartamento / propietario
-            <select value={unidadId} disabled={!listo||cargando||emitiendo} onChange={e=>{setUnidadId(e.target.value);limpiarConsulta();}} className="w-full rounded-xl border px-3 py-3">
+            <select value={unidadId} disabled={ocupadoCorreo||!listo||cargando||emitiendo||masivo} onChange={e=>{setUnidadId(e.target.value);limpiarConsulta();}} className="w-full rounded-xl border px-3 py-3">
               <option value="">Seleccione apartamento</option>
               {unidades.map(u=><option key={u.id} value={u.id}>{u.codigo} — {propietarios.find(p=>normalizar(p.no_apartamento)===normalizar(u.codigo))?.nombre_propietario||"Sin propietario"}</option>)}
             </select>
           </label>
           <label className="space-y-1 text-sm font-bold">Mes de facturación
-            <input type="month" value={periodo} disabled={cargando||emitiendo} onChange={e=>{setPeriodo(e.target.value);limpiarConsulta();}} className="w-full rounded-xl border px-3 py-3"/>
+            <input type="month" value={periodo} disabled={ocupadoCorreo||cargando||emitiendo||masivo} onChange={e=>{setPeriodo(e.target.value);setValidado("");setResultados([]);limpiarConsulta();}} className="w-full rounded-xl border px-3 py-3"/>
           </label>
         </div>
         <p className="mt-3 rounded-xl bg-cyan-50 p-3 text-xs font-semibold text-cyan-900">Mantenimiento: {mesBonito(periodo)} · Gas: {mesBonito(gasPeriodo)}. No se incluyen saldos iniciales ni deudas de otros períodos.</p>
         <div className="mt-4 flex flex-wrap gap-3">
-          <button type="button" onClick={()=>void consultar()} disabled={!unidadId||cargando||emitiendo} className="rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white disabled:opacity-50">{cargando?"Consultando...":"Consultar factura"}</button>
-          <button type="button" onClick={()=>{if(condominioId){void consultar();void cargarFiscal(condominioId);}}} disabled={!unidadId||cargando} className="rounded-xl border px-4 py-3 text-sm font-bold">Actualizar</button>
-          <button type="button" onClick={()=>window.print()} disabled={!puedeImprimir} className="inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-bold disabled:opacity-40"><Printer className="h-4 w-4"/>{documento?"Imprimir NCF / Guardar PDF":"Imprimir borrador"}</button>
-          {!documento && <button type="button" onClick={()=>void emitir()} disabled={!puedeEmitir} className="rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white disabled:opacity-40">{emitiendo?"Emitiendo...":"Emitir NCF oficial"}</button>}
+          <button type="button" onClick={()=>void consultar()} disabled={ocupadoCorreo||!unidadId||cargando||emitiendo||masivo} className="rounded-xl bg-blue-700 px-5 py-3 text-sm font-bold text-white disabled:opacity-50">{cargando?"Consultando...":"Consultar factura"}</button>
+          <button type="button" onClick={()=>{if(condominioId){void consultar();void cargarFiscal(condominioId);}}} disabled={ocupadoCorreo||!unidadId||cargando||masivo||emitiendo} className="rounded-xl border px-4 py-3 text-sm font-bold">Actualizar</button>
+          <button type="button" onClick={()=>window.print()} disabled={ocupadoCorreo||!puedeImprimir} className="inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-bold disabled:opacity-40"><Printer className="h-4 w-4"/>{documento?"Imprimir NCF / Guardar PDF":"Imprimir borrador"}</button>
+          {documento?.estado==="EMITIDO" && <button type="button" disabled={ocupadoCorreo||enviandoCorreo||masivo||cargando} onClick={()=>void enviarCorreo()} className="rounded-xl bg-blue-800 px-4 py-3 text-sm font-bold text-white disabled:opacity-40">{enviandoCorreo?"Procesando...":"Enviar / reenviar correo"}</button>}
+          {!documento && <button type="button" onClick={()=>void emitir()} disabled={ocupadoCorreo||!puedeEmitir||masivo} className="rounded-xl bg-emerald-700 px-4 py-3 text-sm font-bold text-white disabled:opacity-40">{emitiendo?"Emitiendo...":"Emitir NCF oficial"}</button>}
         </div>
         {consultado&&!documento&&!fiscal?.habilitada&&<p className="mt-3 text-xs text-amber-800">La emisión está bloqueada hasta verificar el rango autorizado, la tributación y el operador en Supabase.</p>}
         {consultado&&faltaGas&&<p className="mt-3 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm font-semibold text-amber-950"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0"/>Falta el cargo de gas aprobado del período {mesBonito(gasPeriodo)}. No es posible emitir una factura incompleta.</p>}
@@ -313,6 +434,30 @@ export default function ComprobantesFiscalesPage() {
         </label>}
       </section>
 
+      <section className="rounded-2xl border bg-white p-5 shadow-sm">
+        <h2 className="font-black">Facturación masiva · {mesBonito(periodo)}</h2>
+        <p className="text-sm">{unidades.length} unidades activas · Gas: {mesBonito(gasPeriodo)}</p>
+        <div className="my-3 flex flex-wrap gap-3">
+          <button className="rounded-xl border px-4 py-3 disabled:opacity-40" disabled={ocupadoCorreo||masivo||cargando||emitiendo||!listo} onClick={()=>void procesarMasivo(false)}>Validar todas</button>
+          <button className="rounded-xl bg-emerald-700 px-4 py-3 text-white disabled:opacity-40" disabled={ocupadoCorreo||masivo||cargando||emitiendo||validado!==`${condominioId}:${periodo}`} onClick={()=>void procesarMasivo(true)}>Generar comprobantes pendientes</button>
+        </div>
+        {masivo&&<p>Procesando, no cierre esta página.</p>}
+        <p className="text-xs">{resultados.length} revisadas · {resultados.filter(x=>x.estado==="EMITIDA").length} emitidas · {resultados.filter(x=>x.estado==="EXISTENTE").length} existentes · {resultados.filter(x=>["ERROR","BLOQUEADA"].includes(x.estado)).length} incidencias</p>
+        <div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr><th>Apartamento</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>{resultados.map(x=><tr key={x.id} className="border-b"><td>{x.codigo}</td><td>{x.estado}</td><td>{x.detalle}</td></tr>)}</tbody></table></div>
+      </section>
+      <section className="rounded-2xl border bg-white p-5 shadow-sm">
+        <h2 className="font-black">Envío masivo por correo · {mesBonito(periodo)}</h2>
+        <p className="text-sm text-slate-600">Solo comprobantes emitidos de unidades activas. Los envíos previos se excluyen.</p>
+        <div className="my-3 flex flex-wrap gap-2">
+          <button className="rounded-xl border px-4 py-3 disabled:opacity-40" disabled={ocupadoCorreo||masivo||cargando||emitiendo||enviandoCorreo||!listo} onClick={()=>void procesarCorreos(false)}>Validar destinatarios</button>
+          <button className="rounded-xl bg-blue-800 px-4 py-3 text-white disabled:opacity-40" disabled={ocupadoCorreo||masivo||cargando||emitiendo||enviandoCorreo||loteCorreo!==`${condominioId}:${periodo}`||!filasCorreo.some(f=>f.seleccionado&&f.estado==="LISTA")} onClick={()=>void procesarCorreos(true)}>Enviar seleccionadas</button>
+          {ocupadoCorreo&&<button className="rounded-xl border px-4 py-3" onClick={()=>{detenerCorreo.current=true;}}>Detener después de la actual</button>}
+        </div>
+        {ocupadoCorreo&&<p className="text-sm font-bold">Procesando; no cierre esta página.</p>}
+        {loteCorreo!==`${condominioId}:${periodo}`&&!ocupadoCorreo&&<p className="text-sm">Valide los destinatarios del período actual antes de enviar.</p>}
+        <p className="my-2 text-sm">{filasCorreo.length} revisadas · {filasCorreo.filter(f=>f.estado==="ENVIADA").length} enviadas · {filasCorreo.filter(f=>f.estado==="LISTA").length} listas · {filasCorreo.filter(f=>f.estado==="REVISAR"||f.estado==="EN PROCESO").length} incidencias</p>
+        <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr><th className="p-2"><input aria-label="Seleccionar todas las listas" type="checkbox" disabled={ocupadoCorreo||loteCorreo!==`${condominioId}:${periodo}`} checked={filasCorreo.some(f=>f.estado==="LISTA")&&filasCorreo.filter(f=>f.estado==="LISTA").every(f=>f.seleccionado)} onChange={e=>setFilasCorreo(old=>old.map(f=>({...f,seleccionado:f.estado==="LISTA"&&e.target.checked})))}/></th><th>Unidad</th><th>NCF</th><th>Correo</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>{filasCorreo.map(f=><tr key={f.id} className="border-b"><td className="p-2"><input aria-label={`Seleccionar ${f.codigo}`} type="checkbox" checked={f.seleccionado} disabled={ocupadoCorreo||f.estado!=="LISTA"||loteCorreo!==`${condominioId}:${periodo}`} onChange={e=>setFilasCorreo(old=>old.map(x=>x.id===f.id?{...x,seleccionado:e.target.checked}:x))}/></td><td>{f.codigo}</td><td>{f.ncf}</td><td>{f.destino}</td><td className={f.estado==="ENVIADA"?"text-emerald-700":"text-slate-700"}>{f.estado}</td><td>{f.detalle}</td></tr>)}</tbody></table></div>
+      </section>
       {consultado&&<section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div><h2 className="text-lg font-black">{documento?"Comprobante fiscal emitido":"Vista previa mensual"}</h2>
@@ -389,7 +534,7 @@ export default function ComprobantesFiscalesPage() {
         {' '}* Los pagos y balances son el estado registrado al elaborar el documento.</p>
       {condominioId===ID_DON_JUAN&&sello&&<div className="vam-cf-sello"><img src={sello} alt="Sello del Condominio Don Juan I"/></div>}
       <footer>VAM Administradora de Condominios · 829-792-9292 · {VERSION}</footer>
-    </article>,document.body)}
+    </article>,window.document.body)}
     <style jsx global>{`
       .vam-cf-print{display:none}
       @media print {
